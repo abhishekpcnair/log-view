@@ -4,7 +4,7 @@
 
 **Read log files that are too big for your editor.**
 
-[Get started](#get-started) · [Speed](#speed) · [Levels](#levels) · [Timestamps](#timestamps) · [Limits](#limits)
+[Live demo](https://abhishekpcnair.github.io/log-view/) · [Get started](#get-started) · [Speed](#speed) · [Levels](#levels) · [Timestamps](#timestamps) · [Limits](#limits)
 
 </div>
 
