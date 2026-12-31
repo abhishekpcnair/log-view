@@ -1,0 +1,159 @@
+/// The functions the page calls. A log lives behind the handle `log_new` returns. Counts, offsets
+/// and line numbers cross as `f64`, exact up to 2^53; -1 means "none".
+namespace log_view.wasm
+
+priv const NOTHING: f64 = -1.0
+
+priv struct Page {
+    log: log_view.log.Log
+    pretty: std.bytes.Bytes
+}
+
+priv fn number(n: u64) -> f64 {
+    if n == log_view.log.NONE { NOTHING } else { n.to_f64() }
+}
+
+/// A block can't lend `mut` arguments to `with_box`, so exports that write to one take the page
+/// out and put it back.
+priv fn put_back(handle: u64, move page: Page) {
+    let _ = std.hot.try_box_put(handle, move page)
+}
+
+@export("log_new")
+pub fn log_new() -> u64 {
+    match std.hot.try_box_new(Page { log: log_view.log.Log.new(), pretty: std.bytes.Bytes.new() }) {
+        .Ok(handle) => handle,
+        .Err(_) => 0,
+    }
+}
+
+@export("log_free")
+pub fn log_free(handle: u64) -> bool { std.hot.try_box_drop<Page>(handle) }
+
+/// Indexes a slice. Returns the number of lines so far.
+@export("log_feed")
+pub fn log_feed(handle: u64, slice: [u8]) -> f64 {
+    std.hot.try_with_box_mut<Page, f64>(handle) { mut page =>
+        page.log.feed(slice)
+        number(page.log.lines())
+    } ?? NOTHING
+}
+
+@export("log_finish")
+pub fn log_finish(handle: u64) -> f64 {
+    std.hot.try_with_box_mut<Page, f64>(handle) { mut page =>
+        page.log.finish()
+        number(page.log.lines())
+    } ?? NOTHING
+}
+
+@export("log_search")
+pub fn log_search(handle: u64, needle: [u8], fold: bool) {
+    std.hot.try_with_box_mut<Page, ()>(handle) { mut page => page.log.search(needle, fold) } ?? ()
+}
+
+/// Searches a slice, which may be overwritten. Returns the number of matching lines so far.
+@export("log_search_feed")
+pub fn log_search_feed(handle: u64, mut slice: [u8]) -> f64 {
+    let .Some(page) = std.hot.try_box_take<Page>(handle) else { return NOTHING }
+    page.log.search_feed(mut slice)
+    let hits = number(page.log.hits)
+    put_back(handle, move page)
+    hits
+}
+
+/// Applies the filters. Returns the number of lines shown.
+@export("log_show")
+pub fn log_show(handle: u64, levels: u32, only_hits: bool) -> f64 {
+    std.hot.try_with_box_mut<Page, f64>(handle) { mut page =>
+        page.log.show(levels.to_u8(), only_hits)
+        number(page.log.shown)
+    } ?? NOTHING
+}
+
+/// Fills `out` with: lines, lines per level (none, error, warn, info, debug), matches shown,
+/// JSON lines or not, then the timeline's first and last time, bucket start and bucket width.
+@export("log_stats")
+pub fn log_stats(handle: u64, mut out: [f64]) {
+    std.hot.try_with_box<Page, ()>(handle) { page =>
+        let timeline = page.log.timeline
+        if out.len() >= 12 {
+            out[0] = number(page.log.lines())
+            for i in 0..log_view.line.LEVELS {
+                out[1 + i] = number(page.log.counts[i])
+            }
+            out[6] = number(page.log.shown_hits)
+            out[7] = if page.log.is_json() { 1.0 } else { 0.0 }
+            out[8] = if timeline.empty { NOTHING } else { number(timeline.lo) }
+            out[9] = number(timeline.hi)
+            out[10] = number(timeline.base << timeline.shift)
+            out[11] = number(1u64 << timeline.shift)
+        }
+    } ?? ()
+}
+
+/// Four numbers per timeline bucket: lines, errors, warnings, and the line a click goes to.
+@export("log_timeline")
+pub fn log_timeline(handle: u64, mut out: [f64]) {
+    std.hot.try_with_box<Page, ()>(handle) { page =>
+        let timeline = page.log.timeline
+        for i in 0..std.num.min(log_view.timeline.BUCKETS, out.len() / 4) {
+            let first = if timeline.errors[i] > 0 { timeline.first_error[i] } else { timeline.first_line[i] }
+            out[i * 4] = timeline.lines[i].to_f64()
+            out[i * 4 + 1] = timeline.errors[i].to_f64()
+            out[i * 4 + 2] = timeline.warns[i].to_f64()
+            out[i * 4 + 3] = if timeline.lines[i] == 0 { NOTHING } else { first.to_f64() }
+        }
+    } ?? ()
+}
+
+@export("log_rows")
+pub fn log_rows(handle: u64, from: f64, mut out: [f64]) -> u32 {
+    let .Some(page) = std.hot.try_box_take<Page>(handle) else { return 0 }
+    let n = page.log.rows(from.to_u64(), mut out).to_u32()
+    put_back(handle, move page)
+    n
+}
+
+@export("log_rail")
+pub fn log_rail(handle: u64, mut out: [u8]) {
+    let .Some(page) = std.hot.try_box_take<Page>(handle) else { return }
+    page.log.rail(mut out)
+    put_back(handle, move page)
+}
+
+/// Position of a line among the shown ones.
+@export("log_rank")
+pub fn log_rank(handle: u64, line: f64) -> f64 {
+    std.hot.try_with_box<Page, f64>(handle) { page => number(page.log.rank(line.to_u64())) } ?? NOTHING
+}
+
+/// The next shown match from `line` on, or before it with `back`.
+@export("log_next_hit")
+pub fn log_next_hit(handle: u64, line: f64, back: bool) -> f64 {
+    std.hot.try_with_box<Page, f64>(handle) { page => number(page.log.next_hit(line.to_u64(), back)) } ?? NOTHING
+}
+
+@export("log_hit_rank")
+pub fn log_hit_rank(handle: u64, line: f64) -> f64 {
+    std.hot.try_with_box<Page, f64>(handle) { page => number(page.log.hit_rank(line.to_u64())) } ?? NOTHING
+}
+
+/// Re-indents JSON text and keeps it. Returns its size; `log_pretty_copy` fetches it.
+@export("log_pretty")
+pub fn log_pretty(handle: u64, slice: [u8]) -> u32 {
+    std.hot.try_with_box_mut<Page, u32>(handle) { mut page =>
+        page.pretty = log_view.pretty.indent(slice)
+        page.pretty.len().to_u32()
+    } ?? 0
+}
+
+@export("log_pretty_copy")
+pub fn log_pretty_copy(handle: u64, mut out: [u8]) {
+    std.hot.try_with_box_mut<Page, ()>(handle) { mut page =>
+        for i in 0..std.num.min(out.len(), page.pretty.len()) {
+            out[i] = page.pretty.view_of()[i]
+        }
+        page.pretty = std.bytes.Bytes.new()
+    } ?? ()
+}

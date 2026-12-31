@@ -1,0 +1,342 @@
+/// What one line of a log says about itself: its level, its timestamp, and whether it looks like
+/// a JSON object. Only the first `HEAD` bytes of a line are ever looked at.
+namespace log_view.line
+
+pub const HEAD: u64 = 512
+pub const PLAIN: u8 = 0
+pub const ERROR: u8 = 1
+pub const WARN: u8 = 2
+pub const INFO: u8 = 3
+pub const DEBUG: u8 = 4
+pub const LEVELS: u64 = 5
+/// "No timestamp".
+pub const NO_TIME: u64 = 18446744073709551615
+
+/// How far into a line that isn't JSON a timestamp may start.
+priv const TIME_REACH: u64 = 64
+
+@derive(Copy, Eq)
+pub struct Facts {
+    level: u8
+    time: u64
+    /// The first byte that isn't a space is `{`.
+    brace: bool
+    /// Starts with a space or a tab, as stack frames do.
+    indented: bool
+    blank: bool
+}
+
+pub fn facts(head: [u8]) -> Facts {
+    let first = skip_space(head, 0)
+    let brace = first < head.len() && head[first] == '{'
+    Facts {
+        level: level(head, brace),
+        time: time(head, brace),
+        brace,
+        indented: first > 0 && first < head.len(),
+        blank: first == head.len(),
+    }
+}
+
+@inline
+priv fn is_space(byte: u8) -> bool { byte == ' ' || byte == '\t' || byte == '\r' }
+
+@inline
+priv fn is_digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+@inline
+priv fn is_upper(byte: u8) -> bool { byte >= 'A' && byte <= 'Z' }
+
+@inline
+priv fn is_word(byte: u8) -> bool { (byte | 32) >= 'a' && (byte | 32) <= 'z' || is_digit(byte) || byte == '_' }
+
+priv fn skip_space(text: [u8], from: u64) -> u64 {
+    let i = from
+    while i < text.len() && is_space(text[i]) {
+        i += 1
+    }
+    i
+}
+
+@overflow(wrap)
+priv fn word_end(text: [u8], from: u64) -> u64 {
+    let i = from
+    while i < text.len() && is_word(text[i]) {
+        i += 1
+    }
+    i
+}
+
+/// The level a word names, in any case, or `PLAIN`.
+pub fn word_level(text: [u8], from: u64, to: u64) -> u8 {
+    let n = to - from
+    if n < 3 || n > 11 {
+        return PLAIN
+    }
+    let byte = text[from] | 32
+    if byte == 'e' && (word_is(text, from, to, "error") || word_is(text, from, to, "err") || word_is(text, from, to, "emerg")) {
+        ERROR
+    } else if byte == 'f' && word_is(text, from, to, "fatal") {
+        ERROR
+    } else if byte == 'c' && (word_is(text, from, to, "critical") || word_is(text, from, to, "crit")) {
+        ERROR
+    } else if byte == 'p' && word_is(text, from, to, "panic") {
+        ERROR
+    } else if byte == 's' && word_is(text, from, to, "severe") {
+        ERROR
+    } else if byte == 'a' && word_is(text, from, to, "alert") {
+        ERROR
+    } else if byte == 'w' && (word_is(text, from, to, "warn") || word_is(text, from, to, "warning")) {
+        WARN
+    } else if byte == 'i' && (word_is(text, from, to, "info") || word_is(text, from, to, "information")) {
+        INFO
+    } else if byte == 'n' && word_is(text, from, to, "notice") {
+        INFO
+    } else if byte == 'd' && word_is(text, from, to, "debug") {
+        DEBUG
+    } else if byte == 't' && word_is(text, from, to, "trace") {
+        DEBUG
+    } else if byte == 'v' && word_is(text, from, to, "verbose") {
+        DEBUG
+    } else {
+        PLAIN
+    }
+}
+
+priv fn word_is(text: [u8], from: u64, to: u64, word: str) -> bool {
+    to - from == word.len() && std.bytes.eq_ignore_ascii_case(text, from, to, word)
+}
+
+priv fn is_level_key(text: [u8], from: u64, to: u64) -> bool {
+    let byte = text[from] | 32
+    if byte == 'l' {
+        word_is(text, from, to, "level") || word_is(text, from, to, "lvl") || word_is(text, from, to, "loglevel")
+    } else {
+        byte == 's' && word_is(text, from, to, "severity")
+    }
+}
+
+/// The level in `level=warn`, `"level": "warn"` or `"level":40`, reading on from the key's end.
+priv fn keyed_level(text: [u8], key_end: u64) -> u8 {
+    let i = key_end
+    if i < text.len() && text[i] == '"' {
+        i += 1
+    }
+    i = skip_space(text, i)
+    if i >= text.len() || text[i] != '=' && text[i] != ':' {
+        return PLAIN
+    }
+    i = skip_space(text, i + 1)
+    if i < text.len() && text[i] == '"' {
+        i += 1
+    }
+    let end = word_end(text, i)
+    // Numeric levels: 10 trace, 20 debug, 30 info, 40 warn, 50 error, 60 fatal.
+    if end == i + 2 && is_digit(text[i]) && text[i + 1] == '0' {
+        return match text[i] {
+            '1' | '2' => DEBUG,
+            '3' => INFO,
+            '4' => WARN,
+            '5' | '6' => ERROR,
+            _ => PLAIN,
+        }
+    }
+    word_level(text, i, end)
+}
+
+/// A lowercase level word only counts when it is set apart: `[error]`, `<warn>`, `error:`.
+priv fn set_apart(text: [u8], from: u64, to: u64) -> bool {
+    if to >= text.len() {
+        return false
+    }
+    let next = text[to]
+    if next == ':' {
+        return true
+    }
+    from > 0 && (text[from - 1] == '[' && next == ']' || text[from - 1] == '<' && next == '>')
+}
+
+/// `E1231 10:00:00.000000`: the one-letter prefix Kubernetes components write.
+priv fn klog_level(text: [u8]) -> u8 {
+    if text.len() < 6 || text[5] != ' ' {
+        return PLAIN
+    }
+    for i in 1..5 {
+        if !is_digit(text[i]) {
+            return PLAIN
+        }
+    }
+    match text[0] {
+        'E' | 'F' => ERROR,
+        'W' => WARN,
+        'I' => INFO,
+        'D' => DEBUG,
+        _ => PLAIN,
+    }
+}
+
+/// The first level the line names. In a JSON object the level key wins over words in the message.
+pub fn level(text: [u8], brace: bool) -> u8 {
+    if brace {
+        let keyed = scan_level(text, true)
+        if keyed != PLAIN {
+            return keyed
+        }
+    }
+    let short = klog_level(text)
+    if short != PLAIN {
+        return short
+    }
+    scan_level(text, false)
+}
+
+@overflow(wrap)
+priv fn scan_level(text: [u8], keys_only: bool) -> u8 {
+    let i: u64 = 0
+    while i < text.len() {
+        if !is_word(text[i]) {
+            i += 1
+        } else {
+            let end = word_end(text, i)
+            let n = end - i
+            if n >= 3 && n <= 11 {
+                if is_level_key(text, i, end) {
+                    let found = keyed_level(text, end)
+                    if found != PLAIN {
+                        return found
+                    }
+                } else if !keys_only {
+                    // Most words fail this test, which is cheaper than looking them up.
+                    if is_upper(text[i]) || set_apart(text, i, end) {
+                        let found = word_level(text, i, end)
+                        if found != PLAIN {
+                            return found
+                        }
+                    }
+                }
+            }
+            i = end
+        }
+    }
+    PLAIN
+}
+
+/// Milliseconds since 1970, read as written: a zone offset is not applied.
+pub fn time(text: [u8], brace: bool) -> u64 {
+    let reach = if brace { text.len() } else { std.num.min(text.len(), TIME_REACH) }
+    let i: u64 = 0
+    while i < reach {
+        if !is_digit(text[i]) {
+            i += 1
+        } else {
+            let end = i
+            while end < text.len() && is_digit(text[end]) {
+                end += 1
+            }
+            let found = match end - i {
+                4 => iso_time(text, i),
+                2 => clf_time(text, i),
+                10 | 13 => if brace { epoch_time(text, i, end) } else { NO_TIME },
+                _ => NO_TIME,
+            }
+            if found != NO_TIME {
+                return found
+            }
+            i = end
+        }
+    }
+    NO_TIME
+}
+
+/// The two digits at `at`, or 255.
+@overflow(wrap)
+priv fn two(text: [u8], at: u64) -> u64 {
+    if at + 2 > text.len() || !is_digit(text[at]) || !is_digit(text[at + 1]) {
+        return 255
+    }
+    (text[at] - '0').to_u64() * 10 + (text[at + 1] - '0').to_u64()
+}
+
+@overflow(wrap)
+/// `2026-12-31T10:00:00`, with `/` or a space also allowed, and an optional fraction.
+priv fn iso_time(text: [u8], at: u64) -> u64 {
+    if at + 19 > text.len() {
+        return NO_TIME
+    }
+    let sep = text[at + 4]
+    if sep != '-' && sep != '/' || text[at + 7] != sep || text[at + 10] != 'T' && text[at + 10] != ' ' {
+        return NO_TIME
+    }
+    clock(text, at + 11, two(text, at) * 100 + two(text, at + 2), two(text, at + 5), two(text, at + 8))
+}
+
+/// `31/Dec/2026:10:00:00`, as web servers write it.
+priv fn clf_time(text: [u8], at: u64) -> u64 {
+    if at + 20 > text.len() || text[at + 2] != '/' || text[at + 6] != '/' || text[at + 11] != ':' {
+        return NO_TIME
+    }
+    let names = "janfebmaraprmayjunjulaugsepoctnovdec"
+    let month: u64 = 0
+    for m in 0..12 {
+        if std.bytes.eq_ignore_ascii_case(text, at + 3, at + 6, names[m * 3..m * 3 + 3]) {
+            month = m + 1
+        }
+    }
+    let century = two(text, at + 7)
+    let rest = two(text, at + 9)
+    if century == 255 || rest == 255 {
+        return NO_TIME
+    }
+    clock(text, at + 12, century * 100 + rest, month, two(text, at))
+}
+
+// Every value here is small, and checked 64-bit multiplication is slow on wasm32.
+@overflow(wrap)
+priv fn clock(text: [u8], at: u64, year: u64, month: u64, day: u64) -> u64 {
+    let hour = two(text, at)
+    let minute = two(text, at + 3)
+    let second = two(text, at + 6)
+    if year < 1970 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31 {
+        return NO_TIME
+    }
+    if hour > 23 || minute > 59 || second > 60 || text[at + 2] != ':' || text[at + 5] != ':' {
+        return NO_TIME
+    }
+    let ms: u64 = 0
+    let i = at + 8
+    if i < text.len() && (text[i] == '.' || text[i] == ',') {
+        let scale: u64 = 100
+        i += 1
+        while i < text.len() && scale > 0 && is_digit(text[i]) {
+            ms += (text[i] - '0').to_u64() * scale
+            scale = scale / 10
+            i += 1
+        }
+    }
+    (((days(year, month, day) * 24 + hour) * 60 + minute) * 60 + second) * 1000 + ms
+}
+
+/// Days from 1970-01-01, for years from 1970 on.
+@overflow(wrap)
+priv fn days(year: u64, month: u64, day: u64) -> u64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let m = if month <= 2 { month + 9 } else { month - 3 }
+    y * 365 + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 1 - 719468
+}
+
+/// `"time":1798711200000` or seconds, under a key that means time.
+priv fn epoch_time(text: [u8], at: u64, end: u64) -> u64 {
+    let before = text[0..at]
+    if !(ends_with(before, "\"time\":") || ends_with(before, "\"ts\":") || ends_with(before, "\"timestamp\":")) {
+        return NO_TIME
+    }
+    let value: u64 = 0
+    for i in at..end {
+        value = value * 10 + (text[i] - '0').to_u64()
+    }
+    if end - at == 10 { value * 1000 } else { value }
+}
+
+priv fn ends_with(text: [u8], tail: [u8]) -> bool {
+    text.len() >= tail.len() && std.bytes.eq(text[text.len() - tail.len()..text.len()], tail)
+}

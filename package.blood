@@ -1,0 +1,6 @@
+Package {
+    name: "log_view"
+    version: "0.1.0"
+    toolchain: "0.0.28"
+    ffi: Ffi { symbols: ["log_*"] }
+}

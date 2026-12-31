@@ -1,0 +1,98 @@
+namespace log_view.line_tests
+
+priv fn lv(s: str) -> u8 { log_view.line.facts(s).level }
+
+priv fn ms(s: str) -> u64 { log_view.line.facts(s).time }
+
+test "finds the first level word on a line" {
+    assert lv("2026-12-31 10:00:00 ERROR db: no route") == 1
+    assert lv("Error opening file") == 1
+    assert lv("[error] 12#0: upstream") == 1
+    assert lv("error: expected ;") == 1
+    assert lv("x WARNING disk") == 2
+    assert lv("x WARN disk") == 2
+    assert lv("INFO no errors, 0 ERROR") == 3
+    assert lv("<debug> tick") == 4
+    assert lv("TRACE enter") == 4
+    assert lv("panic: runtime error") == 1
+}
+
+test "ignores words that only look like levels" {
+    assert lv("") == 0
+    assert lv("there was an error in here") == 0
+    assert lv("ERRORS=3") == 0
+    assert lv("ERROR_COUNT 3") == 0
+    assert lv("myERROR") == 0
+    assert lv("err") == 0
+}
+
+test "prefers the level key over words in the message" {
+    assert lv("time=x level=warn msg=\"ERROR\"") == 2
+    assert lv(r#"{"msg":"Error connecting","level":"warn"}"#) == 2
+    assert lv(r#"{"level" : "INFO"}"#) == 3
+    assert lv(r#"{"level":50,"time":1798711200000}"#) == 1
+    assert lv(r#"{"level":"#) == 0
+    assert lv(r#"{"level":""#) == 0
+    assert lv("level") == 0
+    assert lv(r#"{"severity":"CRITICAL"}"#) == 1
+    assert lv(r#"{"error":null}"#) == 0
+}
+
+test "reads the one-letter Kubernetes prefix" {
+    assert lv("E1231 10:00:00.000000 1 a.go:1] boom") == 1
+    assert lv("I1231 10:00:00.000000 1 a.go:1] ERROR") == 3
+    assert lv("E12 x") == 0
+    assert lv("E12345 x") == 0
+}
+
+test "reads each supported timestamp format" {
+    let want: u64 = 1798711200000
+    assert ms("2026-12-31T10:00:00Z x") == want
+    assert ms("2026-12-31 10:00:00") == want
+    assert ms("2026/12/31 10:00:00 [error]") == want
+    assert ms("2026-12-31 10:00:00,123 x") == want + 123
+    assert ms("2026-12-31 10:00:00.1") == want + 100
+    assert ms("2026-12-31 10:00:00.123456789") == want + 123
+    assert ms("1.2.3.4 - - [31/Dec/2026:10:00:00 +0000] \"GET /\"") == want
+    assert ms(r#"{"level":30,"time":1798711200000}"#) == want
+    assert ms(r#"{"ts":1798711200}"#) == want
+    assert ms("1970-01-01 00:00:00") == 0
+    assert ms("2024-02-29 00:00:00") == 1709164800000
+    assert ms("2000-03-01 00:00:00") == 951868800000
+}
+
+test "rejects broken and unrelated numbers as timestamps" {
+    let none = log_view.line.NO_TIME
+    assert ms("2026-13-31 10:00:00") == none
+    assert ms("2026-12-31 25:00:00") == none
+    assert ms("2026-12-31 10:00") == none
+    assert ms("2026-12-31") == none
+    assert ms("1234") == none
+    assert ms("31/Dec/2026:10:00:0") == none
+    assert ms("31/Foo/2026:10:00:00") == none
+    assert ms("31/Dec/20x6:10:00:00") == none
+    assert ms(r#"{"id":1798711200000}"#) == none
+    assert ms("20x6-12-31 10:00:00") == none
+}
+
+test "tells blank, indented and JSON lines apart" {
+    let f = log_view.line.facts("  at main")
+    assert f.indented && !f.blank && !f.brace
+    assert log_view.line.facts("   ").blank
+    assert !log_view.line.facts("   ").indented
+    assert log_view.line.facts("").blank
+    assert log_view.line.facts(" {}").brace
+}
+
+/// Any bytes at all must be readable: a trap would take the whole page down.
+@timeout(ms: 60000)
+test "never traps on any mix of bytes" (seed: u64, mut t: std.Tape) {
+    let pieces = ["2026-12-31 10:00:00", "\"level\":", "level=", "error", "ERROR", "31/Dec/2026:10:", "{", "\"", ":", "=", " ", "\"time\":", "1798711200000", "9", "[", "]", "\r", "\t", "é"]
+    let d: Vec<u8> = []
+    let n = t.pick(30)
+    for i in 0..n {
+        d.push_bytes(pieces[t.pick(19)])
+    }
+    let f = log_view.line.facts(d)
+    assert f.level <= 4
+}

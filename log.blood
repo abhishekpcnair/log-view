@@ -1,0 +1,473 @@
+/// The index of one log: where each line starts, what it is, which lines match the search and
+/// which ones the filters show. The text itself is never kept; callers feed the file in slices of
+/// any size, cut anywhere, first to index it and again for each search.
+namespace log_view.log
+
+/// Bits of a line's flag byte. The low three are its level.
+pub const LEVEL: u8 = 7
+/// A stack-trace line that took the level of the line above it.
+pub const CONTINUED: u8 = 8
+pub const HIT: u8 = 16
+
+pub const NONE: u64 = 18446744073709551615
+pub const EVERY_LEVEL: u8 = 31
+/// Numbers per line written by `Log.rows`.
+pub const ROW: u64 = 4
+/// Bytes per bucket written by `Log.rail`.
+pub const RAIL: u64 = 3
+
+priv const BLOCK: u64 = 4096
+priv const HIGH: u64 = 4294967296
+
+pub struct Log {
+    /// Bytes indexed so far.
+    bytes: u64
+    /// The low half of each line's offset. `wraps` lists the lines at which the high half goes up.
+    starts: Vec<u32>
+    wraps: Vec<u64>
+    flags: Vec<u8>
+    counts: Vec<u64>
+    /// Lines that look like `{...}`, and lines that aren't blank.
+    objects: u64
+    filled: u64
+    timeline: log_view.timeline.Timeline
+
+    /// The start of a line that the last slice cut off, and its last byte that isn't a space.
+    head: Vec<u8>
+    open: bool
+    last: u8
+    /// Where the newest finished line ends.
+    end: u64
+
+    needle: Vec<u8>
+    fold: bool
+    carry: Vec<u8>
+    searched: u64
+    cursor: u64
+    hits: u64
+
+    levels: u8
+    only_hits: bool
+    /// How many lines are shown before each block of `BLOCK` lines. Empty while all are shown.
+    ranks: Vec<u64>
+    shown: u64
+    shown_hits: u64
+}
+
+pub fn Log.new() -> Log {
+    Log {
+        bytes: 0,
+        starts: [],
+        wraps: [],
+        flags: [],
+        counts: Vec.filled(log_view.line.LEVELS, 0u64),
+        objects: 0,
+        filled: 0,
+        timeline: log_view.timeline.Timeline.new(),
+        head: [],
+        open: false,
+        last: 0,
+        end: 0,
+        needle: [],
+        fold: false,
+        carry: [],
+        searched: 0,
+        cursor: 0,
+        hits: 0,
+        levels: EVERY_LEVEL,
+        only_hits: false,
+        ranks: [],
+        shown: 0,
+        shown_hits: 0,
+    }
+}
+
+/// Finished lines. A line the last slice cut off isn't counted until its end arrives.
+pub fn Log.lines(log: Log) -> u64 { log.flags.len() }
+
+/// Indexes the next slice of the file.
+pub fn Log.feed(mut log: Log, slice: [u8]) {
+    let at: u64 = 0
+    while at < slice.len() {
+        let end = std.bytes.find_byte(slice, at, slice.len(), '\n')
+        if !log.open {
+            log.push_start(log.bytes + at)
+        }
+        if end == slice.len() {
+            log.keep_head(slice[at..end])
+            log.open = true
+        } else if log.open {
+            log.keep_head(slice[at..end])
+            log.close_open(log.bytes + end)
+        } else {
+            let line = slice[at..end]
+            let facts = log_view.line.facts(line[0..std.num.min(line.len(), log_view.line.HEAD)])
+            log.close(facts, last_ink(line, 0), log.bytes + end)
+        }
+        at = end + 1
+    }
+    log.bytes += slice.len()
+}
+
+/// Call once after the last slice: a file may end without a newline.
+pub fn Log.finish(mut log: Log) {
+    if log.open {
+        log.close_open(log.bytes)
+    }
+}
+
+priv fn Log.push_start(mut log: Log, start: u64) {
+    while log.wraps.len() < start / HIGH {
+        log.wraps.push(log.starts.len())
+    }
+    log.starts.push((start % HIGH).to_u32())
+}
+
+priv fn Log.keep_head(mut log: Log, part: [u8]) {
+    let room = log_view.line.HEAD - log.head.len()
+    log.head.push_bytes(part[0..std.num.min(room, part.len())])
+    log.last = last_ink(part, log.last)
+}
+
+priv fn Log.close_open(mut log: Log, end: u64) {
+    let facts = log_view.line.facts(log.head)
+    let last = log.last
+    log.close(facts, last, end)
+    log.head.clear()
+    log.last = 0
+    log.open = false
+}
+
+priv fn Log.close(mut log: Log, facts: log_view.line.Facts, last: u8, end: u64) {
+    let flag = facts.level
+    let line = log.flags.len()
+    if facts.level == log_view.line.PLAIN && facts.indented && line > 0 {
+        let above = log.flags[line - 1] & LEVEL
+        if above != log_view.line.PLAIN {
+            flag = above | CONTINUED
+        }
+    }
+    let level = flag & LEVEL
+    log.counts[level.to_u64()] += 1
+    if !facts.blank {
+        log.filled += 1
+    }
+    if facts.brace && last == '}' {
+        log.objects += 1
+    }
+    if facts.time != log_view.line.NO_TIME && flag & CONTINUED == 0 {
+        log.timeline.add(facts.time, level, line.to_u32())
+    }
+    log.flags.push(flag)
+    log.end = end
+}
+
+/// The last byte that isn't white space, or `before` if there is none.
+priv fn last_ink(slice: [u8], before: u8) -> u8 {
+    let i = slice.len()
+    while i > 0 {
+        let byte = slice[i - 1]
+        if byte != ' ' && byte != '\t' && byte != '\r' {
+            return byte
+        }
+        i -= 1
+    }
+    before
+}
+
+/// Nine lines in ten are objects.
+pub fn Log.is_json(log: Log) -> bool { log.objects > 0 && log.objects * 10 >= log.filled * 9 }
+
+pub fn Log.start_of(log: Log, line: u64) -> u64 {
+    let high: u64 = 0
+    while high < log.wraps.len() && log.wraps[high] <= line {
+        high += 1
+    }
+    high * HIGH + log.starts[line].to_u64()
+}
+
+/// Where the line's text ends, before its newline. A carriage return is still included.
+pub fn Log.end_of(log: Log, line: u64) -> u64 {
+    if line + 1 < log.lines() { log.start_of(line + 1) - 1 } else { log.end }
+}
+
+// ---- search ----
+
+/// Starts a search. Feed it the whole file again with `search_feed`. `needle` holds no newline.
+/// With `fold`, ASCII letters match in either case.
+pub fn Log.search(mut log: Log, needle: [u8], fold: bool) {
+    let old = needle.to_vec()
+    if fold {
+        lower(mut old)
+    }
+    log.needle = move old
+    log.fold = fold
+    log.carry.clear()
+    log.searched = 0
+    log.cursor = 0
+    log.hits = 0
+    for i in 0..log.flags.len() {
+        log.flags[i] = log.flags[i] & (255 - HIT)
+    }
+}
+
+/// Searches the next slice. Lowers its letters in place when the search ignores case.
+pub fn Log.search_feed(mut log: Log, mut slice: [u8]) {
+    let width = log.needle.len()
+    if width == 0 || slice.len() == 0 {
+        return
+    }
+    if log.fold {
+        lower(mut slice)
+    }
+    // Matches that begin in the last slice end within the first `m - 1` bytes of this one.
+    let kept = log.carry.len()
+    log.carry.push_bytes(slice[0..std.num.min(width - 1, slice.len())])
+    let seam = std.mem.take(mut log.carry)
+    log.mark(seam, log.searched - kept)
+    log.mark(slice, log.searched)
+    if slice.len() >= width - 1 {
+        seam.clear()
+        seam.push_bytes(slice[slice.len() - (width - 1)..slice.len()])
+    } else if seam.len() > width - 1 {
+        // A slice shorter than the needle: slide the window along by what came in.
+        seam = seam.view_of()[seam.len() - (width - 1)..seam.len()].to_vec()
+    }
+    log.carry = move seam
+    log.searched += slice.len()
+}
+
+/// Flags every line of `d`, which sits at `base` in the file, that holds a match.
+priv fn Log.mark(mut log: Log, slice: [u8], base: u64) {
+    let at: u64 = 0
+    let lines = log.lines()
+    while at < slice.len() {
+        let hit = std.bytes.find(slice, at, slice.len(), log.needle)
+        if hit == slice.len() {
+            return
+        }
+        while log.cursor + 1 < lines && log.start_of(log.cursor + 1) <= base + hit {
+            log.cursor += 1
+        }
+        if log.cursor >= lines {
+            return
+        }
+        if log.flags[log.cursor] & HIT == 0 {
+            log.flags[log.cursor] = log.flags[log.cursor] | HIT
+            log.hits += 1
+        }
+        // One match is enough for a line.
+        let end = log.end_of(log.cursor)
+        if end <= base + hit {
+            return
+        }
+        at = end - base
+    }
+}
+
+pub fn lower(mut slice: [u8]) {
+    let i: u64 = 0
+    while i + 16 <= slice.len() {
+        let v = std.simd.u8x16.load_slice(slice, i)
+        std.simd.u8x16.store_slice(std.simd.u8x16.to_ascii_lower(v), mut slice, i)
+        i += 16
+    }
+    while i < slice.len() {
+        slice[i] = std.text.ascii_lower(slice[i])
+        i += 1
+    }
+}
+
+// ---- what is shown ----
+
+/// Shows the levels whose bits are set in `levels` and, with `only_hits`, only matching lines.
+pub fn Log.show(mut log: Log, levels: u8, only_hits: bool) {
+    log.levels = levels
+    log.only_hits = only_hits
+    log.ranks.clear()
+    log.shown = 0
+    log.shown_hits = 0
+    let shown: u64 = 0
+    let hits: u64 = 0
+    let from: u64 = 0
+    while from < log.flags.len() {
+        log.ranks.push(shown)
+        let to = std.num.min(from + BLOCK, log.flags.len())
+        let part = tally(log.flags, from, to, levels, only_hits)
+        shown += part.shown
+        hits += part.hits
+        from = to
+    }
+    log.shown = shown
+    log.shown_hits = hits
+}
+
+@inline
+priv fn shows(flag: u8, levels: u8, only_hits: bool) -> bool {
+    (levels >> (flag & LEVEL)) & 1 == 1 && (!only_hits || flag & HIT != 0)
+}
+
+@derive(Copy)
+priv struct Tally {
+    shown: u64
+    hits: u64
+    errors: u64
+    warns: u64
+}
+
+/// Counts the shown lines in `from..to`, sixteen at a time.
+priv fn tally(flags: [u8], from: u64, to: u64, levels: u8, only_hits: bool) -> Tally {
+    let ones: [u8; 16] = [0; 16]
+    let errors: [u8; 16] = [0; 16]
+    let warns: [u8; 16] = [0; 16]
+    for level in 0..log_view.line.LEVELS {
+        ones[level] = (levels >> level.to_u8()) & 1
+    }
+    errors[1] = ones[1]
+    warns[2] = ones[2]
+    let is_shown = std.simd.u8x16.from_array(ones)
+    let is_error = std.simd.u8x16.from_array(errors)
+    let is_warn = std.simd.u8x16.from_array(warns)
+    let one = std.simd.u8x16.splat(1)
+    let every = std.simd.u8x16.splat(if only_hits { 0 } else { 1 })
+    let sum = Tally { shown: 0, hits: 0, errors: 0, warns: 0 }
+    let i = from
+    while i + 16 <= to {
+        let flag = std.simd.u8x16.load_slice(flags, i)
+        let level = flag & std.simd.u8x16.splat(LEVEL)
+        let hit = std.simd.u8x16.min(flag & std.simd.u8x16.splat(HIT), one)
+        let kept = hit | every
+        let shown = std.simd.u8x16.swizzle(is_shown, level) & kept
+        sum.shown += std.simd.u8x16.reduce_add(shown).to_u64()
+        sum.hits += std.simd.u8x16.reduce_add(shown & hit).to_u64()
+        sum.errors += std.simd.u8x16.reduce_add(std.simd.u8x16.swizzle(is_error, level) & kept).to_u64()
+        sum.warns += std.simd.u8x16.reduce_add(std.simd.u8x16.swizzle(is_warn, level) & kept).to_u64()
+        i += 16
+    }
+    while i < to {
+        let flag = flags[i]
+        if shows(flag, levels, only_hits) {
+            sum.shown += 1
+            sum.hits += (flag & HIT).to_u64() / HIT.to_u64()
+            sum.errors += if flag & LEVEL == log_view.line.ERROR { 1 } else { 0 }
+            sum.warns += if flag & LEVEL == log_view.line.WARN { 1 } else { 0 }
+        }
+        i += 1
+    }
+    sum
+}
+
+/// The `k`th shown line, or `NONE`.
+pub fn Log.nth(log: Log, k: u64) -> u64 {
+    if k >= log.shown {
+        return NONE
+    }
+    let lo: u64 = 0
+    let hi = log.ranks.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if log.ranks[mid] <= k {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let left = k - log.ranks[lo]
+    let i = lo * BLOCK
+    while i < log.flags.len() {
+        if shows(log.flags[i], log.levels, log.only_hits) {
+            if left == 0 {
+                return i
+            }
+            left -= 1
+        }
+        i += 1
+    }
+    NONE
+}
+
+/// How many shown lines come before `line`. Lines indexed since the last `show` aren't shown yet.
+pub fn Log.rank(log: Log, line: u64) -> u64 {
+    if line >= log.flags.len() || line / BLOCK >= log.ranks.len() {
+        return log.shown
+    }
+    let n = log.ranks[line / BLOCK]
+    for i in line / BLOCK * BLOCK..line {
+        if shows(log.flags[i], log.levels, log.only_hits) {
+            n += 1
+        }
+    }
+    n
+}
+
+/// The nearest shown match at or after `line`, or before it; `NONE` if there isn't one.
+pub fn Log.next_hit(log: Log, line: u64, back: bool) -> u64 {
+    if back {
+        let i = std.num.min(line, log.flags.len())
+        while i > 0 {
+            i -= 1
+            if log.flags[i] & HIT != 0 && shows(log.flags[i], log.levels, false) {
+                return i
+            }
+        }
+    } else {
+        for i in std.num.min(line, log.flags.len())..log.flags.len() {
+            if log.flags[i] & HIT != 0 && shows(log.flags[i], log.levels, false) {
+                return i
+            }
+        }
+    }
+    NONE
+}
+
+/// How many shown matches come before `line`.
+pub fn Log.hit_rank(log: Log, line: u64) -> u64 {
+    tally(log.flags, 0, std.num.min(line, log.flags.len()), log.levels, false).hits
+}
+
+/// Writes line number, start, end and flags for the shown lines from the `k`th on. Returns how many.
+pub fn Log.rows(log: Log, k: u64, mut out: [f64]) -> u64 {
+    let line = log.nth(k)
+    let n: u64 = 0
+    while line < log.flags.len() && (n + 1) * ROW <= out.len() {
+        if shows(log.flags[line], log.levels, log.only_hits) {
+            out[n * ROW] = line.to_f64()
+            out[n * ROW + 1] = log.start_of(line).to_f64()
+            out[n * ROW + 2] = log.end_of(line).to_f64()
+            out[n * ROW + 3] = log.flags[line].to_f64()
+            n += 1
+        }
+        line += 1
+    }
+    n
+}
+
+/// Sums up the shown lines for the scroll rail: for each equal stretch of them, how dense its
+/// errors, warnings and matches are, from 0 to 255. Anything present is at least 1.
+pub fn Log.rail(log: Log, mut out: [u8]) {
+    let buckets = out.len() / RAIL
+    if buckets == 0 {
+        return
+    }
+    let from: u64 = 0
+    for bucket in 0..buckets {
+        // While every line is shown, positions are line numbers.
+        let stop = log.shown * (bucket + 1) / buckets
+        let to = if stop == log.shown {
+            log.flags.len()
+        } else if log.levels == EVERY_LEVEL && !log.only_hits {
+            stop
+        } else {
+            log.nth(stop)
+        }
+        let part = tally(log.flags, from, to, log.levels, log.only_hits)
+        out[bucket * RAIL] = density(part.errors, part.shown)
+        out[bucket * RAIL + 1] = density(part.warns, part.shown)
+        out[bucket * RAIL + 2] = density(part.hits, part.shown)
+        from = to
+    }
+}
+
+priv fn density(n: u64, size: u64) -> u8 {
+    if n == 0 { 0 } else { ((n * 255 + size - 1) / size).to_u8() }
+}

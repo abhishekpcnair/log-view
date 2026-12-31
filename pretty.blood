@@ -1,0 +1,76 @@
+/// Re-indents a JSON object without parsing it into values, so big numbers, key order and
+/// duplicate keys come out exactly as logged. Text that isn't JSON passes through unharmed.
+namespace log_view.pretty
+
+priv const DEEPEST: u64 = 32
+
+pub fn indent(text: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len() * 2)
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let byte = text[i]
+        if byte == '"' {
+            let end = string_end(text, i)
+            out.push_bytes(text[i..end])
+            i = end
+        } else {
+            match byte {
+                '{' | '[' => {
+                    let next = skip(text, i + 1)
+                    out.push_byte(byte)
+                    if next < text.len() && (text[next] == '}' || text[next] == ']') {
+                        out.push_byte(text[next])
+                        i = next
+                    } else {
+                        depth += 1
+                        new_line(mut out, depth)
+                    }
+                },
+                '}' | ']' => {
+                    depth = if depth > 0 { depth - 1 } else { 0 }
+                    new_line(mut out, depth)
+                    out.push_byte(byte)
+                },
+                ',' => {
+                    out.push_byte(byte)
+                    new_line(mut out, depth)
+                },
+                ':' => out.push_str(": "),
+                ' ' | '\t' | '\r' | '\n' => {},
+                _ => out.push_byte(byte),
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn string_end(text: [u8], from: u64) -> u64 {
+    let i = from + 1
+    while i < text.len() {
+        if text[i] == '\\' {
+            i += 2
+        } else if text[i] == '"' {
+            return i + 1
+        } else {
+            i += 1
+        }
+    }
+    text.len()
+}
+
+priv fn skip(text: [u8], from: u64) -> u64 {
+    let i = from
+    while i < text.len() && (text[i] == ' ' || text[i] == '\t') {
+        i += 1
+    }
+    i
+}
+
+priv fn new_line(mut out: std.bytes.Bytes, depth: u64) {
+    out.push_byte('\n')
+    for _i in 0..std.num.min(depth, DEEPEST) {
+        out.push_str("  ")
+    }
+}

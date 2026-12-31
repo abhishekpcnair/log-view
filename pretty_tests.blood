@@ -1,0 +1,14 @@
+namespace log_view.pretty_tests
+
+priv fn p(s: str) -> str fails { std.Malformed } { log_view.pretty.indent(s).to_str()? }
+
+test "indenting leaves values as logged" {
+    assert p(r#"{"a":12345678901234567890,"b":[1, 2],"c":{},"d":"x,\"{y"}"#)? == "{\n  \"a\": 12345678901234567890,\n  \"b\": [\n    1,\n    2\n  ],\n  \"c\": {},\n  \"d\": \"x,\\\"{y\"\n}"
+}
+
+test "broken JSON passes through without a trap" {
+    assert p("")? == ""
+    assert p("}}")? == "\n}\n}"
+    assert p("\"abc\\")? == "\"abc\\"
+    assert p("[ ]")? == "[]"
+}

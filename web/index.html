@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- No address is allowed for connections, so the page can't send a log anywhere. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src blob:; style-src 'unsafe-inline'; img-src data:">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%23fff' d='M0 0h16v16H0z'/%3E%3Cpath fill='%231b2226' d='M2 3h12v2H2zM2 11h9v2H2z'/%3E%3Cpath fill='%23b3261e' d='M2 7h12v2H2z'/%3E%3C/svg%3E">
+<title>log-view</title>
+<style>/*STYLE*/</style>
+</head>
+<body class="empty">
+<header>
+  <h1>log-view</h1>
+  <p id="about"></p>
+  <button id="open" type="button">Open file</button>
+  <input id="file" type="file" hidden>
+</header>
+
+<section id="when" aria-label="Errors over time">
+  <canvas id="timeline"></canvas>
+  <p id="axis"><span></span><span id="reading"></span><span></span></p>
+</section>
+
+<section id="tools">
+  <div id="find" role="search">
+    <input id="query" type="text" placeholder="Search" aria-label="Search" autocomplete="off" spellcheck="false">
+    <button id="case" type="button" aria-pressed="false" title="Match case">Aa</button>
+    <output id="found"></output>
+    <button id="back" type="button" title="Previous match (Shift+Enter)">Prev</button>
+    <button id="next" type="button" title="Next match (Enter)">Next</button>
+    <button id="only" type="button" aria-pressed="false">Only matches</button>
+  </div>
+  <div id="levels" role="group" aria-label="Levels shown"></div>
+</section>
+
+<main>
+  <div id="sheet" tabindex="0" role="region" aria-label="Log lines"><div id="wide"></div></div>
+  <canvas id="rail" tabindex="0" role="scrollbar" aria-controls="sheet" aria-orientation="vertical" aria-valuemin="0" aria-label="Position in the log"></canvas>
+  <div id="welcome">
+    <p class="big">Drop a log file here</p>
+    <p>Too big for your editor is fine. The file is read in slices and never leaves this computer.</p>
+    <button id="pick" type="button">Choose a file</button>
+  </div>
+  <p id="nothing" hidden></p>
+</main>
+
+<aside id="detail" hidden>
+  <div><strong id="which"></strong><button id="copy" type="button">Copy</button><button id="close" type="button">Close</button></div>
+  <pre tabindex="0"></pre>
+</aside>
+
+<script type="text/plain" id="core">/*WASM*/</script>
+<script type="text/plain" id="worker">/*WORKER*/</script>
+<script>/*APP*/</script>
+</body>
+</html>

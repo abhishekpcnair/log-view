@@ -1,0 +1,333 @@
+namespace log_view.log_tests
+
+/// Indexes `d` in slices of `step` bytes, the first one `first` long.
+priv fn cut(d: [u8], first: u64, step: u64) -> log_view.log.Log {
+    let g = log_view.log.Log.new()
+    let at: u64 = 0
+    let size = first
+    while at < d.len() {
+        let end = std.num.min(at + size, d.len())
+        g.feed(d[at..end])
+        at = end
+        size = step
+    }
+    g.finish()
+    g.show(log_view.log.EVERY_LEVEL, false)
+    g
+}
+
+priv fn find(mut g: log_view.log.Log, d: [u8], needle: str, fold: bool, first: u64, step: u64) {
+    g.search(needle, fold)
+    let at: u64 = 0
+    let size = first
+    while at < d.len() {
+        let end = std.num.min(at + size, d.len())
+        let part = d[at..end].to_vec()
+        g.search_feed(mut part)
+        at = end
+        size = step
+    }
+    g.show(g.levels, g.only_hits)
+}
+
+/// Everything a reader can see of the index, as text.
+priv fn describe(g: log_view.log.Log) -> str {
+    let s = "json ${g.is_json()} hits ${g.hits} lo ${g.timeline.lo} hi ${g.timeline.hi} objects ${g.objects} filled ${g.filled}\n"
+    for i in 0..g.lines() {
+        s.push("${g.start_of(i)}-${g.end_of(i)}:${g.flags[i]}\n")
+    }
+    s
+}
+
+priv fn text_of(d: [u8], g: log_view.log.Log, i: u64) -> str fails { std.Malformed } {
+    d[g.start_of(i)..g.end_of(i)].to_vec().view_of().to_str()?
+}
+
+priv const MIXED: str = "2026-12-31 10:00:00 ERROR disk\r\n\tat böot\n\n{\"level\":\"warn\",\"msg\":\"日本 disk\"}\r\nDISK info\nlast 🩸 Disk"
+
+test "an empty file has no lines" {
+    let g = cut("", 1, 1)
+    assert g.lines() == 0
+    assert g.shown == 0
+    assert g.nth(0) == log_view.log.NONE
+    assert !g.is_json()
+    find(mut g, "", "x", true, 1, 1)
+    assert g.hits == 0
+    assert g.next_hit(0, false) == log_view.log.NONE
+    assert g.next_hit(0, true) == log_view.log.NONE
+    let out = Vec.filled(9, 7u8)
+    g.rail(mut out)
+    assert out[0] == 0 && out[8] == 0
+    let rows = Vec.filled(8, 0.0f64)
+    assert g.rows(0, mut rows) == 0
+}
+
+test "only a newline ends a line" {
+    assert cut("\n", 1, 1).lines() == 1
+    assert cut("\n\n\n", 9, 9).lines() == 3
+    assert cut("a", 1, 1).lines() == 1
+    assert cut("a\n", 1, 1).lines() == 1
+    assert cut("a\nb", 1, 1).lines() == 2
+    // A carriage return alone doesn't end a line.
+    assert cut("a\rb\n", 1, 1).lines() == 1
+    let d = "one\r\ntwo"
+    let g = cut(d, 9, 9)
+    assert text_of(d, g, 0)? == "one\r"
+    assert text_of(d, g, 1)? == "two"
+}
+
+test "stack-trace lines take the level above them" {
+    let g = cut(MIXED, 999, 999)
+    assert g.lines() == 6
+    assert g.flags[0] == 1
+    assert g.flags[1] == 9
+    assert g.flags[2] == 0
+    assert g.flags[3] == 2
+    assert g.flags[4] == 0
+    assert g.counts[1] == 2 && g.counts[2] == 1 && g.counts[0] == 3
+    assert g.timeline.lo == 1798711200000 && g.timeline.hi == g.timeline.lo
+    assert text_of(MIXED, g, 5)? == "last 🩸 Disk"
+}
+
+/// The main guarantee: where the file is cut never changes the result.
+@timeout(ms: 120000)
+test "cutting the file anywhere changes nothing" {
+    let whole = cut(MIXED, 999, 999)
+    let needles = ["disk", "k\r", "本", "🩸 D", "last 🩸 Disk", "2026-12-31 10:00:00 ERROR disk", "nope", "i"]
+    let want: Vec<str> = []
+    for needle in needles {
+        find(mut whole, MIXED, needle, true, 999, 999)
+        want.push(describe(whole))
+    }
+    let n = std.bytes.of_str(MIXED).len()
+    for first in 1..n + 1 {
+        let g = cut(MIXED, first, 999)
+        for i in 0..needles.len() {
+            find(mut g, MIXED, needles[i], true, first, 999)
+            assert describe(g) == want[i]
+        }
+    }
+    for step in 1..8 {
+        let g = cut(MIXED, step, step)
+        for i in 0..needles.len() {
+            find(mut g, MIXED, needles[i], true, step, step)
+            assert describe(g) == want[i]
+        }
+    }
+}
+
+test "search counts lines, not matches" {
+    let d = "aa aa\nb\nAa\naaa\nxa\nax"
+    let g = cut(d, 99, 99)
+    find(mut g, d, "aa", false, 99, 99)
+    assert g.hits == 2
+    assert g.next_hit(0, false) == 0
+    assert g.next_hit(1, false) == 3
+    assert g.next_hit(3, true) == 0
+    assert g.next_hit(4, false) == log_view.log.NONE
+    assert g.hit_rank(3) == 1
+    find(mut g, d, "AA", true, 99, 99)
+    assert g.hits == 3
+    // A match can't run over a line's end.
+    find(mut g, d, "ax", false, 99, 99)
+    assert g.hits == 1
+    find(mut g, d, "", false, 99, 99)
+    assert g.hits == 0 && g.next_hit(0, false) == log_view.log.NONE
+}
+
+test "a line longer than its kept prefix is indexed whole" {
+    let d: Vec<u8> = []
+    d.push_bytes("INFO start ")
+    for _i in 0..3000 {
+        d.push('x')
+    }
+    d.push_bytes(" ERROR needle\nWARN short\n")
+    for step in [100u64, 511, 512, 513, 5000] {
+        let g = cut(d, step, step)
+        assert g.lines() == 2
+        assert g.flags[0] == 3
+        assert g.end_of(0) == 3024
+        assert g.flags[1] == 2
+        assert g.head.len() == 0
+        find(mut g, d, "needle", false, step, step)
+        assert g.hits == 1 && g.next_hit(0, false) == 0
+    }
+}
+
+test "nine objects in ten lines make a JSON log" {
+    assert cut("{\"a\":1}\n{\"a\":2}  \r\n\n{\"a\":{}}", 3, 3).is_json()
+    assert !cut("{\"a\":1}\nplain\n", 3, 3).is_json()
+    assert !cut("{ open\n", 3, 3).is_json()
+}
+
+test "line offsets go past 4 GiB" {
+    let g = log_view.log.Log.new()
+    g.feed("a\nb\n")
+    // As if 9 GiB of one line had gone by.
+    g.bytes += 9663676416
+    g.feed("c\nd")
+    g.finish()
+    assert g.start_of(1) == 2
+    assert g.start_of(2) == 9663676420
+    assert g.end_of(2) == 9663676421
+    assert g.end_of(3) == 9663676423
+    assert g.wraps.len() == 2
+}
+
+/// Filters over enough lines to use several rank blocks, checked against a plain count.
+@timeout(ms: 120000)
+test "filters agree with a plain count" {
+    let d: Vec<u8> = []
+    let n: u64 = 9000
+    for i in 0..n {
+        d.push_bytes(match i % 10 {
+            0 => "ERROR a\n",
+            1 | 2 => "WARN b\n",
+            3 => "note\n",
+            _ => "INFO c\n",
+        })
+    }
+    let g = cut(d, 1000, 1000)
+    assert g.shown == n
+    assert g.nth(8999) == 8999 && g.rank(8999) == 8999
+    g.show(2, false)
+    assert g.shown == 900
+    for k in [0u64, 1, 409, 410, 819, 820, 899] {
+        assert g.nth(k) == k * 10
+        assert g.rank(k * 10) == k
+        assert g.rank(k * 10 + 5) == k + 1
+    }
+    assert g.nth(900) == log_view.log.NONE
+    assert g.rank(999999) == 900
+    let rows = Vec.filled(12, 0.0f64)
+    assert g.rows(898, mut rows) == 2
+    assert rows[0] == 8980.0 && rows[4] == 8990.0 && rows[3] == 1.0
+
+    find(mut g, d, "warn", true, 1000, 1000)
+    assert g.hits == 1800 && g.shown_hits == 0
+    assert g.next_hit(0, false) == log_view.log.NONE
+    g.show(6, true)
+    assert g.shown == 1800 && g.shown_hits == 1800
+    assert g.nth(0) == 1 && g.nth(3) == 12
+    g.show(6, false)
+    assert g.shown == 2700 && g.shown_hits == 1800
+
+    let rail = Vec.filled(30, 0u8)
+    g.rail(mut rail)
+    for b in 0..10 {
+        assert rail[b * 3] == 85 && rail[b * 3 + 1] == 170 && rail[b * 3 + 2] == 170
+    }
+    g.show(0, false)
+    assert g.shown == 0
+    g.rail(mut rail)
+    assert rail[0] == 0
+}
+
+test "the scroll map may have more buckets than lines" {
+    let g = cut("ERROR\nx\n", 99, 99)
+    let rail = Vec.filled(30, 0u8)
+    g.rail(mut rail)
+    let marked: u64 = 0
+    for b in 0..10 {
+        if rail[b * 3] > 0 {
+            marked += 1
+        }
+    }
+    assert marked == 1
+}
+
+/// Random bytes, random cuts, checked against a slow count of the same thing.
+@timeout(ms: 120000)
+test "random logs agree with a slow count" (seed: u64, mut t: std.Tape) {
+    let pieces = ["a", "ab", "aab", "B", "\n", "\r\n", "é", "ERROR", " "]
+    let d: Vec<u8> = []
+    let n = t.pick(60)
+    for i in 0..n {
+        d.push_bytes(pieces[t.pick(9)])
+    }
+    let needle = pieces[t.pick(3)]
+    let g = cut(d, t.pick(9) + 1, t.pick(9) + 1)
+    find(mut g, d, needle, false, t.pick(9) + 1, t.pick(5) + 1)
+    let lines: u64 = 0
+    let hits: u64 = 0
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        assert g.start_of(lines) == at && g.end_of(lines) == end
+        if std.bytes.find(d, at, end, needle) < end {
+            hits += 1
+        }
+        lines += 1
+        at = end + 1
+    }
+    assert g.lines() == lines
+    assert g.hits == hits
+}
+
+/// Lines as `tools/genlog.py` writes them.
+test "generated logs give the expected counts" {
+    let p = cut("2026-12-31 00:00:00.015 WARN  [api] disk is 91% full path=/export/日本 ms=631 trace=82b118747627a214\n2026-12-31 00:00:00.000 INFO  [mailer] job finished path=/v1/orders/8812 ms=632 trace=e9692a7f8704ce75\n2026-12-31 00:00:00.027 DEBUG [queue] retry not needed path=/v2/search?q=ünïcode ms=168 trace=1154808e0654e37e\n", 50, 50)
+    assert p.counts[0] == 0
+    assert p.counts[1] == 0
+    assert p.counts[2] == 1
+    assert p.counts[3] == 1
+    assert p.counts[4] == 1
+    assert !p.is_json() && !p.timeline.empty
+    let j = cut("{\"time\":\"2026-12-31 00:00:00.050\", \"level\": \"warn\", \"service\": \"billing\", \"msg\": \"slow query\", \"path\": \"/export/日本\", \"ms\": 378, \"trace\": \"edadf990d61dfc82\"}\n{\"time\":\"2026-12-31 00:00:00.005\", \"level\": \"info\", \"service\": \"billing\", \"msg\": \"user signed in\", \"path\": \"/v1/orders\", \"ms\": 5, \"trace\": \"59de5f8fceec2aa7\"}\n{\"time\":\"2026-12-31 00:00:00.000\", \"level\": \"debug\", \"service\": \"api\", \"msg\": \"pool has 14 idle connections\", \"path\": \"/healthz\", \"ms\": 327, \"trace\": \"ef5eba51a4111459\"}\n", 50, 50)
+    assert j.counts[0] == 0
+    assert j.counts[1] == 0
+    assert j.counts[2] == 1
+    assert j.counts[3] == 1
+    assert j.counts[4] == 1
+    assert j.is_json() && !j.timeline.empty
+}
+
+test "a line indexed after the last show has a safe rank" {
+    let d: Vec<u8> = Vec.filled(9000, '\n')
+    let g = log_view.log.Log.new()
+    g.feed("a\nb\n")
+    g.show(log_view.log.EVERY_LEVEL, false)
+    g.feed(d)
+    assert g.rank(1) == 1
+    assert g.rank(9001) <= g.lines()
+    assert g.nth(1) == 1 && g.nth(2) == log_view.log.NONE
+    assert g.next_hit(9001, true) == log_view.log.NONE
+}
+
+/// `show`, `rail` and `hit_rank` count sixteen lines at a time; `rank` and `next_hit` go one by one.
+@timeout(ms: 120000)
+test "counting in blocks agrees with counting line by line" (seed: u64, mut tape: std.Tape) {
+    let log = log_view.log.Log.new()
+    let text: Vec<u8> = []
+    let words = ["ERROR x\n", "WARN\n", "INFO x\n", "DEBUG\n", "x\n"]
+    for _i in 0..tape.pick(200) + 60 {
+        text.push_bytes(words[tape.pick(5)])
+    }
+    log.feed(text)
+    log.finish()
+    find(mut log, text, "x", false, 9999999, 1)
+    log.show(tape.pick(32).to_u8(), tape.pick(2) == 1)
+    let end = log.lines() - 1
+    let shown = log.rank(end)
+    if log.nth(shown) == end {
+        shown += 1
+    }
+    assert log.shown == shown
+    let hits: u64 = 0
+    let at = log.next_hit(0, false)
+    while at != log_view.log.NONE {
+        assert log.hit_rank(at) == hits
+        hits += 1
+        at = log.next_hit(at + 1, false)
+    }
+    assert log.shown_hits == hits
+    // One bucket for each shown line shows each line's own kind.
+    let rail = Vec.filled(log.shown * 3, 0u8)
+    log.rail(mut rail)
+    for k in 0..std.num.min(log.shown, 300) {
+        let flag = log.flags[log.nth(k)]
+        assert (rail[k * 3] == 255) == (flag & 7 == 1)
+        assert (rail[k * 3 + 1] == 255) == (flag & 7 == 2)
+        assert (rail[k * 3 + 2] == 255) == (flag & 16 != 0)
+    }
+}

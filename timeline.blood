@@ -1,0 +1,95 @@
+/// A histogram over time whose range isn't known up front. It holds a fixed number of buckets and
+/// doubles their width whenever a timestamp falls outside, so memory never grows with the log.
+namespace log_view.timeline
+
+pub const BUCKETS: u64 = 1024
+pub const NO_LINE: u32 = 4294967295
+
+pub struct Timeline {
+    /// A bucket is `1 << shift` milliseconds wide; bucket 0 starts at `base << shift`.
+    shift: u32
+    base: u64
+    empty: bool
+    lo: u64
+    hi: u64
+    lines: Vec<u32>
+    errors: Vec<u32>
+    warns: Vec<u32>
+    /// Where a click lands: the bucket's first error, or its first line if it has none.
+    first_line: Vec<u32>
+    first_error: Vec<u32>
+}
+
+pub fn Timeline.new() -> Timeline {
+    Timeline {
+        shift: 0,
+        base: 0,
+        empty: true,
+        lo: 0,
+        hi: 0,
+        lines: Vec.filled(BUCKETS, 0u32),
+        errors: Vec.filled(BUCKETS, 0u32),
+        warns: Vec.filled(BUCKETS, 0u32),
+        first_line: Vec.filled(BUCKETS, NO_LINE),
+        first_error: Vec.filled(BUCKETS, NO_LINE),
+    }
+}
+
+pub fn Timeline.add(mut timeline: Timeline, ms: u64, level: u8, line: u32) {
+    if timeline.empty {
+        timeline.empty = false
+        timeline.lo = ms
+        timeline.hi = ms
+        timeline.base = ms
+    }
+    if ms < timeline.lo {
+        timeline.lo = ms
+    }
+    if ms > timeline.hi {
+        timeline.hi = ms
+    }
+    let bucket = ms >> timeline.shift
+    if bucket < timeline.base || bucket - timeline.base >= BUCKETS {
+        timeline.refit()
+    }
+    let i = (ms >> timeline.shift) - timeline.base
+    timeline.lines[i] += 1
+    timeline.first_line[i] = std.num.min(timeline.first_line[i], line)
+    if level == log_view.line.ERROR {
+        timeline.errors[i] += 1
+        timeline.first_error[i] = std.num.min(timeline.first_error[i], line)
+    } else if level == log_view.line.WARN {
+        timeline.warns[i] += 1
+    }
+}
+
+/// Moves every bucket into a wider or shifted window that covers `lo..=hi`.
+priv fn Timeline.refit(mut timeline: Timeline) {
+    let shift = timeline.shift
+    while (timeline.hi >> shift) - (timeline.lo >> shift) >= BUCKETS {
+        shift += 1
+    }
+    // Growing backwards, leave the room at the front, so that a newest-first log rarely refits.
+    let base = timeline.lo >> shift
+    if base < timeline.base >> (shift - timeline.shift) {
+        let top = timeline.hi >> shift
+        base = if top + 1 > BUCKETS { top + 1 - BUCKETS } else { 0 }
+    }
+    let next = Timeline.new()
+    for i in 0..BUCKETS {
+        if timeline.lines[i] > 0 {
+            let j = ((timeline.base + i) >> (shift - timeline.shift)) - base
+            next.lines[j] += timeline.lines[i]
+            next.errors[j] += timeline.errors[i]
+            next.warns[j] += timeline.warns[i]
+            next.first_line[j] = std.num.min(next.first_line[j], timeline.first_line[i])
+            next.first_error[j] = std.num.min(next.first_error[j], timeline.first_error[i])
+        }
+    }
+    next.shift = shift
+    next.base = base
+    next.empty = false
+    next.lo = timeline.lo
+    next.hi = timeline.hi
+    timeline = move next
+}

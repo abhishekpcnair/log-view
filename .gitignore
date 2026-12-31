@@ -1,0 +1,4 @@
+.blood/
+dist/
+*.log
+__pycache__/
